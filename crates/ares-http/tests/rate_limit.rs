@@ -15,15 +15,15 @@ use std::time::Duration;
 
 use ares_http::config::{RateLimitConfig, ServerConfig};
 use ares_http::middleware::rate_limit::{
-    legacy_keys_warning, warn_legacy_keys, ManualClock, RateLimitLayer, RefusalCounts, Tracked,
-    EXEMPT_HEALTH_PATHS,
+    EXEMPT_HEALTH_PATHS, ManualClock, RateLimitLayer, RefusalCounts, Tracked, legacy_keys_warning,
+    warn_legacy_keys,
 };
+use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
-use axum::Router;
 use tower::ServiceExt;
 
 // ============================================================================

@@ -20,7 +20,13 @@ pub async fn track_usage(mut req: Request, next: Next) -> Response {
         req.extensions_mut().insert(usage.clone());
     }
 
+    // Wall-clock time of the metered request, from entry to the response head
+    // (for a streamed body: to the first byte). Written to
+    // `usage_events.duration_ms`; without it the column stayed at its default 0
+    // on every HTTP row.
+    let started = std::time::Instant::now();
     let response = next.run(req).await;
+    let duration_ms = elapsed_ms(started.elapsed());
 
     // Snapshot path is authoritative (handlers record success explicitly).
     // Header fallback revives the dead path for emitters that only set
@@ -39,7 +45,19 @@ pub async fn track_usage(mut req: Request, next: Next) -> Response {
             // Quota counters ride the same persist step as the event row:
             // the gate reads the caches, so a request that writes only the
             // row is never counted (ares#96).
-            let _ = record_usage_params(&tenant_id, api_key_id.as_deref(), &snapshot, &db).await;
+            if let Err(error) = record_usage_params(
+                &tenant_id,
+                api_key_id.as_deref(),
+                &snapshot,
+                duration_ms,
+                &db,
+            )
+            .await
+            {
+                // A lost usage row is a billing gap: never silent. The text names
+                // the database fault only; no request content reaches this path.
+                tracing::error!(error = %error, "usage event not recorded");
+            }
         });
     }
 
@@ -136,6 +154,14 @@ pub(crate) struct UsageEventParams {
     pub counts_source: Option<String>,
     pub api_key_id: Option<String>,
     pub reason_code: Option<String>,
+    /// Wall-clock request time in whole milliseconds (see [`elapsed_ms`]).
+    pub duration_ms: i64,
+}
+
+/// A request's duration as whole milliseconds, rounded up: a request that took
+/// any time at all is never recorded as 0 (0 means "not measured").
+pub(crate) fn elapsed_ms(elapsed: std::time::Duration) -> i64 {
+    i64::try_from(elapsed.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX)
 }
 
 /// Returns true when any metering header is present.
@@ -233,7 +259,7 @@ pub(crate) fn extract_metering_from_response(
 // Test-only: exercised solely by the metering tests below.
 #[cfg(test)]
 pub(crate) fn usage_event_params(tenant_id: &str, snapshot: &MeteringSnapshot) -> UsageEventParams {
-    usage_event_params_with_key(tenant_id, None, snapshot)
+    usage_event_params_with_key(tenant_id, None, snapshot, 0)
 }
 
 /// Builds INSERT bind parameters with per-key attribution.
@@ -242,6 +268,7 @@ pub(crate) fn usage_event_params_with_key(
     tenant_id: &str,
     api_key_id: Option<&str>,
     snapshot: &MeteringSnapshot,
+    duration_ms: i64,
 ) -> UsageEventParams {
     UsageEventParams {
         tenant_id: tenant_id.to_string(),
@@ -256,6 +283,7 @@ pub(crate) fn usage_event_params_with_key(
         counts_source: snapshot.counts_source.clone(),
         api_key_id: api_key_id.map(|s| s.to_string()),
         reason_code: snapshot.reason_code.clone(),
+        duration_ms,
     }
 }
 
@@ -270,6 +298,7 @@ pub(crate) fn usage_event_params_from_ctx(ctx: &Arc<Context>) -> Option<UsageEve
         &usage.tenant_id,
         usage.api_key_id.as_deref(),
         &snapshot,
+        0,
     ))
 }
 
@@ -277,9 +306,10 @@ async fn record_usage_params(
     tenant_id: &str,
     api_key_id: Option<&str>,
     snapshot: &MeteringSnapshot,
+    duration_ms: i64,
     db: &TenantDb,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let params = usage_event_params_with_key(tenant_id, api_key_id, snapshot);
+    let params = usage_event_params_with_key(tenant_id, api_key_id, snapshot, duration_ms);
 
     // Record usage event.
     // Use runtime `sqlx::query` (not the `query!` macro) so downstream
@@ -287,7 +317,7 @@ async fn record_usage_params(
     // Library crates that ship via crates.io cannot rely on a live DB
     // or bundled cache being available to their consumers.
     sqlx::query(
-        "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, api_key_id, reason_code, created_at) VALUES ($1, $2, 'http', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, api_key_id, reason_code, duration_ms, created_at) VALUES ($1, $2, 'http', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(params.tenant_id)
@@ -302,6 +332,7 @@ async fn record_usage_params(
     .bind(params.counts_source)
     .bind(params.api_key_id)
     .bind(params.reason_code)
+    .bind(params.duration_ms)
     .bind(chrono::Utc::now().timestamp())
     .execute(db.pool())
     .await?;

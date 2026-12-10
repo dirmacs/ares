@@ -157,8 +157,8 @@ struct RunRow {
     error: Option<String>,
 }
 
-/// `reason_code, success, model_name, provider_name` as read from `usage_events`.
-type UsageColumns = (Option<String>, bool, Option<String>, Option<String>);
+/// `reason_code, success, model_name, provider_name, duration_ms` as read from `usage_events`.
+type UsageColumns = (Option<String>, bool, Option<String>, Option<String>, i64);
 
 /// The run's `usage_events` row.
 #[derive(Debug)]
@@ -167,6 +167,7 @@ struct UsageRow {
     success: bool,
     model_name: Option<String>,
     provider_name: Option<String>,
+    duration_ms: i64,
 }
 
 impl Fixture {
@@ -355,7 +356,7 @@ impl Fixture {
         let started = Instant::now();
         loop {
             let rows: Vec<UsageColumns> = sqlx::query_as(
-                "SELECT reason_code, success, model_name, provider_name FROM usage_events \
+                "SELECT reason_code, success, model_name, provider_name, duration_ms FROM usage_events \
                      WHERE tenant_id = $1",
             )
             .bind(&self.tenant_id)
@@ -369,6 +370,7 @@ impl Fixture {
                     success: row.1,
                     model_name: row.2.clone(),
                     provider_name: row.3.clone(),
+                    duration_ms: row.4,
                 };
             }
             assert!(
@@ -483,6 +485,10 @@ async fn failed_run_meters_reason_code() {
         usage.reason_code.as_deref(),
         Some("llm_error"),
         "the failure class must reach usage_events: {usage:?}"
+    );
+    assert!(
+        usage.duration_ms > 0,
+        "a failed run still records how long it took: {usage:?}"
     );
 }
 
@@ -688,6 +694,54 @@ async fn completed_run_reason_code_stays_null() {
         "a completed run meters no reason_code"
     );
     assert_eq!(usage.model_name.as_deref(), Some(STUB_MODEL), "{usage:?}");
+    assert_eq!(
+        usage.provider_name.as_deref(),
+        Some(STUB_PROVIDER),
+        "{usage:?}"
+    );
+    // The meter measures the request: the stub answered, so the time is real, and it is
+    // never the column's default 0 that stood for "not measured".
+    assert!(
+        usage.duration_ms > 0,
+        "a metered request records a non-zero duration: {usage:?}"
+    );
+}
+
+/// A chat that fails before its agent is resolved still names what it can: the rows carry the
+/// `unresolved` marker (never `unknown`, never NULL) and the measured duration.
+#[tokio::test]
+async fn failed_chat_names_unresolved_and_records_duration() {
+    let Some(fx) = Fixture::new(Stub::Answer, MODEL_ALIAS).await else {
+        return;
+    };
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/chat")
+        .header("authorization", format!("Bearer {}", fx.api_key))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"message": "hello"}).to_string()))
+        .expect("build the chat request");
+    let response = fx
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router answers");
+    assert_ne!(
+        response.status(),
+        StatusCode::OK,
+        "the chat must fail: the test registry has no orchestrator agent"
+    );
+
+    let usage = fx.usage_row().await;
+    assert!(!usage.success, "{usage:?}");
+    assert_eq!(usage.model_name.as_deref(), Some(UNRESOLVED), "{usage:?}");
+    assert_eq!(
+        usage.provider_name.as_deref(),
+        Some(UNRESOLVED),
+        "{usage:?}"
+    );
+    assert!(usage.duration_ms > 0, "{usage:?}");
 }
 
 // ---------------------------------------------------------------------------

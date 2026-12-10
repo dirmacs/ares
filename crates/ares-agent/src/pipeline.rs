@@ -867,9 +867,10 @@ async fn execute_target_agent(
     );
 
     let usage_pool = pool.clone();
+    let usage_duration_ms = duration_ms as i64;
     tokio::spawn(async move {
         let _ = sqlx::query(
-            "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, duration_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(usage.tenant_id)
@@ -883,6 +884,7 @@ async fn execute_target_agent(
         .bind(usage.provider_name)
         .bind(usage.success)
         .bind(usage.counts_source)
+        .bind(usage_duration_ms)
         .bind(chrono::Utc::now().timestamp())
         .execute(&usage_pool)
         .await;

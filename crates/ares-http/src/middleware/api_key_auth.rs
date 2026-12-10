@@ -918,12 +918,19 @@ mod tests {
         )
     }
 
+    /// The same metered response after a pause: the measured duration must cover it.
+    async fn slow_metered_handler() -> Response {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        metered_handler().await
+    }
+
     /// Production layer order: db injection (outermost) → API-key auth →
     /// `track_usage` (innermost, so it observes the `TenantContext` that auth
     /// inserts and the metered response on the way out).
     fn build_metered_app(tenant_db: Arc<TenantDb>) -> Router {
         Router::new()
             .route("/protected", get(metered_handler))
+            .route("/slow", get(slow_metered_handler))
             .layer(axum::middleware::from_fn(
                 crate::middleware::usage::track_usage,
             ))
@@ -974,6 +981,122 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         stored_requests(pool, tenant_id, "daily_rate_limits").await
+    }
+
+    /// One metered request, then the tenant's one `usage_events` row, as
+    /// `(model_name, provider_name, agent_name, success, duration_ms, api_key_id)`.
+    async fn metered_row(
+        pool: &sqlx::PgPool,
+        tenant_id: &str,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+        i64,
+        Option<String>,
+    ) {
+        for _ in 0..200 {
+            let rows: Vec<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                bool,
+                i64,
+                Option<String>,
+            )> = sqlx::query_as(
+                "SELECT model_name, provider_name, agent_name, success, duration_ms, api_key_id \
+                 FROM usage_events WHERE tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .fetch_all(pool)
+            .await
+            .expect("read usage row");
+            if let Some(row) = rows.into_iter().next() {
+                return row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("no usage_events row for the metered request");
+    }
+
+    /// The per-call meter: a request writes a row naming the real model, provider
+    /// and agent, the key that made it, and how long it took. A duration of 0 is
+    /// what the column held on every HTTP row before this was measured.
+    #[tokio::test]
+    async fn test_metered_request_records_duration_model_and_key() {
+        let _db_guard = DB_TEST_LOCK.lock().await;
+
+        let db = Arc::new(ares_test_support::client().await);
+        let tenant_db = Arc::new(TenantDb::new(db.clone()));
+        let (tenant_id, api_key) = provision_tenant(&tenant_db, "meter-duration").await;
+        let app = build_metered_app(tenant_db);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/slow")
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (model, provider, agent, success, duration_ms, key_id) =
+            metered_row(&db.pool, &tenant_id).await;
+        assert_eq!(model.as_deref(), Some("test-model"));
+        assert_eq!(provider.as_deref(), Some("test-provider"));
+        assert_eq!(agent.as_deref(), Some("test-agent"));
+        assert!(success);
+        assert!(
+            duration_ms >= 80,
+            "the row must carry the request's measured time (handler slept 80 ms), got {duration_ms}"
+        );
+        assert!(
+            key_id.is_some(),
+            "the row names the API key that made the call"
+        );
+    }
+
+    /// A fast request is never recorded as 0: the duration rounds up to a whole
+    /// millisecond, so 0 keeps meaning "not measured".
+    #[tokio::test]
+    async fn test_fast_metered_request_duration_is_never_zero() {
+        let _db_guard = DB_TEST_LOCK.lock().await;
+
+        let db = Arc::new(ares_test_support::client().await);
+        let tenant_db = Arc::new(TenantDb::new(db.clone()));
+        let (tenant_id, api_key) = provision_tenant(&tenant_db, "meter-fast").await;
+        let app = build_metered_app(tenant_db);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/protected")
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (_, _, _, _, duration_ms, _) = metered_row(&db.pool, &tenant_id).await;
+        assert!(duration_ms >= 1, "got {duration_ms}");
+    }
+
+    #[test]
+    fn elapsed_ms_rounds_up_and_never_reports_a_measured_request_as_zero() {
+        use crate::middleware::usage::elapsed_ms;
+        use std::time::Duration;
+        assert_eq!(elapsed_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(elapsed_ms(Duration::from_micros(999)), 1);
+        assert_eq!(elapsed_ms(Duration::from_micros(1000)), 1);
+        assert_eq!(elapsed_ms(Duration::from_micros(1001)), 2);
+        assert_eq!(elapsed_ms(Duration::from_millis(250)), 250);
+        assert_eq!(elapsed_ms(Duration::ZERO), 0);
     }
 
     /// Regression (ares#96): real requests must move the quota counters the

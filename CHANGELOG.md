@@ -6,6 +6,13 @@ All notable changes to ARES are documented here. This project follows [Semantic 
 
 ## Unreleased
 
+### Fixed
+
+- **`usage_events.duration_ms` is now written.** The HTTP metering path (`track_usage`) never set it, so the column held its default 0 on every `source = http` row; the scheduler, pipeline and trigger inserts did not set it either. `track_usage` now times the request (entry to response head; for a streamed body, to the first byte) and the three background writers pass the run's duration. Durations round up to a whole millisecond, so a measured request is never 0 (0 keeps meaning "not measured").
+- **A failed `POST /v1/chat` names the model and provider it resolved**, or the marker `unresolved` when it failed before the agent was built, in both `agent_runs` and `usage_events`. It used `unknown` / NULL. A completed `POST /v1/agents/{name}/run` whose response carries no model metadata falls back to the resolved primary before `unknown`.
+- The legacy chat stream's `agent_runs` row records its duration (it recorded 0).
+- A failed usage insert on the HTTP path is logged at `error` instead of dropped silently.
+
 ---
 
 ## 0.11.10 - 2026-11-04

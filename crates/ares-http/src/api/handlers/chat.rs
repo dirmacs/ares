@@ -765,6 +765,7 @@ fn chat_stream_response(
         };
 
         // Send start event
+        let stream_started = std::time::Instant::now();
         let agent_name = AgentRegistry::type_to_name(&agent_type);
         let stream_run_id = uuid::Uuid::new_v4().to_string();
         active_runs.start(crate::active_runs::ActiveRun {
@@ -902,6 +903,8 @@ fn chat_stream_response(
             let itok = ares_agent::memory::estimate_tokens(&message) as i64;
             let otok = ares_agent::memory::estimate_tokens(&full_response) as i64;
             let model = user_agent.model.clone();
+            // Stream wall-clock time, first token request to the last token.
+            let stream_duration_ms = stream_started.elapsed().as_millis().max(1) as i64;
             let metadata = stream_run_metadata(
                 runtime_workspace_id.clone(),
                 &context_id_clone,
@@ -910,7 +913,7 @@ fn chat_stream_response(
             tokio::spawn(async move {
                 let _ = ares_store::agent_runs::insert_agent_run_with_metadata(
                     &pool, &tid, &aname, Some(&tid), "completed",
-                    itok, otok, 0, None, &model, "unknown", true, Some(&metadata),
+                    itok, otok, stream_duration_ms, None, &model, "unknown", true, Some(&metadata),
                 )
                 .await;
             });

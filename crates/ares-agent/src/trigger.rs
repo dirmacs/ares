@@ -702,9 +702,10 @@ async fn execute_triggered_agent_legacy(
         let usage_success = trigger_usage_success(status);
         let usage_counts_source =
             Some(trigger_skill_counts_source(skill_result.is_ok()).to_string());
+        let usage_duration_ms = duration_ms;
         tokio::spawn(async move {
             let _ = sqlx::query(
-                "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, created_at) VALUES ($1, $2, 'trigger', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+                "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, duration_ms, created_at) VALUES ($1, $2, 'trigger', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
             )
             .bind(uuid::Uuid::new_v4().to_string())
             .bind(usage_tid)
@@ -717,6 +718,7 @@ async fn execute_triggered_agent_legacy(
             .bind(Some("skill".to_string()))
             .bind(usage_success)
             .bind(usage_counts_source)
+            .bind(usage_duration_ms)
             .bind(chrono::Utc::now().timestamp())
             .execute(&usage_pool)
             .await;
@@ -958,9 +960,10 @@ async fn execute_triggered_agent_legacy(
     let token_total = input_tokens + output_tokens;
     let usage_success = trigger_usage_success(status);
     let usage_counts_source = Some(counts_source.clone());
+    let usage_duration_ms = duration_ms as i64;
     tokio::spawn(async move {
         let _ = sqlx::query(
-            "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, created_at) VALUES ($1, $2, 'trigger', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+            "INSERT INTO usage_events (id, tenant_id, source, request_count, token_count, input_tokens, output_tokens, model_name, agent_name, provider_name, success, counts_source, duration_ms, created_at) VALUES ($1, $2, 'trigger', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(usage_tid)
@@ -973,6 +976,7 @@ async fn execute_triggered_agent_legacy(
         .bind(usage_provider)
         .bind(usage_success)
         .bind(usage_counts_source)
+        .bind(usage_duration_ms)
         .bind(chrono::Utc::now().timestamp())
         .execute(&usage_pool)
         .await;

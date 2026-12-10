@@ -141,9 +141,20 @@ pub async fn v1_chat(
         if let Some(ext) = eruka_context.clone() {
             req_ctx.provide(ares_agent::ExternalContext(ext));
         }
+        // `Execute` writes the primary it resolved here once the agent is built, so a
+        // chat that fails after that still names the real model and provider.
+        let resolved = ares_agent::execution::ResolvedModelSlot::new();
+        let req_ctx = req_ctx.with_intercept(resolved.clone());
         let exec_result = match exec_svc.run(&req, &req_ctx).await {
             Ok(ok) => ok,
             Err(e) => {
+                let (failed_model, failed_provider) = match resolved.get() {
+                    Some(r) => (r.model_name, r.provider_name),
+                    None => (
+                        super::agents::UNRESOLVED_MARKER.to_string(),
+                        super::agents::UNRESOLVED_MARKER.to_string(),
+                    ),
+                };
                 // Failure path still meters: zeroed counts with success=false.
                 // Error text stays in the body via HttpError; headers carry
                 // only the boolean flag (never raw text).
@@ -151,9 +162,9 @@ pub async fn v1_chat(
                     u.record(metering_snapshot(
                         0,
                         0,
-                        None,
+                        Some(failed_model.clone()),
                         Some(agent_name.clone()),
-                        None,
+                        Some(failed_provider.clone()),
                         false,
                         Some("estimated".to_string()),
                     ));
@@ -182,8 +193,8 @@ pub async fn v1_chat(
                         pipeline_id: None,
                         schedule_id: None,
                         trigger_id: None,
-                        // A failed chat names no provider (its row says `unknown`), so it names
-                        // no endpoint or region either.
+                        // A failed chat names the provider it resolved (or `unresolved`), but
+                        // not where it sent the call: no endpoint or region.
                         resolved_endpoint: None,
                         region: None,
                         ..Default::default()
@@ -200,8 +211,8 @@ pub async fn v1_chat(
                             0,
                             duration_ms,
                             err_text.as_deref(),
-                            "unknown",
-                            "unknown",
+                            &failed_model,
+                            &failed_provider,
                             false,
                             Some(&metadata),
                         )

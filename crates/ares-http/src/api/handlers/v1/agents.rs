@@ -510,7 +510,7 @@ fn app_error_variant(error: &ares_types::types::AppError) -> &'static str {
 /// resolved (the agent was never built, so no provider was chosen or called).
 /// Not a model id or a provider name, and distinct from `unknown`, which the
 /// pre-insert writes before the outcome is known.
-const UNRESOLVED_MARKER: &str = "unresolved";
+pub(crate) const UNRESOLVED_MARKER: &str = "unresolved";
 
 /// Failed-run response + metering pieces: zeroed counts, generic wire error
 /// text plus the failure class, and the caller's model/provider labels. The
@@ -672,6 +672,7 @@ async fn run_configurable_agent_path(
                 response,
                 &effective_message,
                 duration_ms,
+                resolved.get(),
             )
             .await
         }
@@ -738,6 +739,7 @@ async fn complete_llm_run(
     response: ares_agent::AgentResponse,
     effective_message: &str,
     duration_ms: u64,
+    resolved: Option<ares_agent::execution::ResolvedModel>,
 ) -> Result<AgentRunOutcome> {
     let counts_source = llm_counts_source(response.usage.as_ref());
     let (input_tokens, output_tokens) = llm_token_counts_u64(
@@ -745,15 +747,20 @@ async fn complete_llm_run(
         effective_message,
         &response.content,
     );
+    // The answering client's metadata names the model; when a response carries
+    // none, the primary `Execute` resolved is the next best true name. `unknown`
+    // is only for a run that reports neither.
     let model_name = response
         .metadata
         .as_ref()
         .map(|m| m.model_name.clone())
+        .or_else(|| resolved.as_ref().map(|r| r.model_name.clone()))
         .unwrap_or_else(|| "unknown".to_string());
     let provider_name = response
         .metadata
         .as_ref()
         .map(|m| m.provider_name.clone())
+        .or_else(|| resolved.as_ref().map(|r| r.provider_name.clone()))
         .unwrap_or_else(|| "unknown".to_string());
     // Where the provider that answered sends its calls (a fallback's when a fallback answered),
     // from the metadata the server built; never from the request.

@@ -19,10 +19,42 @@ use genai::chat::{
 };
 use genai::resolver::{AuthData, Endpoint};
 use genai::{Client, ModelIden, ServiceTarget};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 const PROVIDER_WEB_SEARCH: &str = "provider_web_search";
+
+/// The one HTTP client every model call goes through.
+///
+/// A `reqwest::Client` is a handle to a connection pool, so clones are cheap
+/// and share connections. A `GenaiClient` is built per request on the agent
+/// paths, and each used to build its own `reqwest::Client`: the system root
+/// certificates were loaded again and a fresh TLS connection opened for every
+/// model call, which cost CPU, a file descriptor and allocator churn per
+/// request. Nothing provider-specific lives on the client (endpoint, auth and
+/// headers go on each request), so one shared client serves every provider.
+fn shared_http() -> Result<reqwest::Client> {
+    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(http) = HTTP.get() {
+        return Ok(http.clone());
+    }
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .no_proxy()
+        .build()
+        .map_err(|e| AppError::External(format!("failed to build reqwest client: {e}")))?;
+    Ok(HTTP
+        .get_or_init(|| {
+            #[cfg(test)]
+            HTTP_INITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            http
+        })
+        .clone())
+}
+
+/// How many times the shared client was installed (tests only).
+#[cfg(test)]
+static HTTP_INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// HTTP LLM client over `genai` 0.7.
 pub struct GenaiClient {
@@ -35,13 +67,8 @@ impl GenaiClient {
     /// Build a client from a resolved provider. Uses our reqwest 0.13 rustls
     /// client (300s timeout) rather than genai's default builder (which `.expect`s).
     pub fn new(provider: GenaiProvider) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .no_proxy()
-            .build()
-            .map_err(|e| AppError::External(format!("failed to build reqwest client: {e}")))?;
         let inner = Client::builder()
-            .with_reqwest(http)
+            .with_reqwest(shared_http()?)
             .build()
             .map_err(|e| AppError::External(format!("failed to build genai client: {e}")))?;
         Ok(Self {
@@ -986,6 +1013,16 @@ mod tests {
             custom_index: None,
         };
         GenaiClient::new(provider).expect("test client builds")
+    }
+
+    #[test]
+    fn every_client_shares_one_http_client() {
+        // One GenaiClient per request used to mean one reqwest client (and a
+        // reload of the root certificates) per request.
+        for _ in 0..200 {
+            let _ = test_client(crate::client::ModelParams::default());
+        }
+        assert_eq!(HTTP_INITS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

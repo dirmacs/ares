@@ -137,10 +137,7 @@ pub async fn v1_chat(
         } else {
             state_ctx.clone()
         };
-        let req_ctx = ares_agent::tenant_scope(&req_ctx, &tc.tenant_id);
-        if let Some(ext) = eruka_context.clone() {
-            req_ctx.provide(ares_agent::ExternalContext(ext));
-        }
+        let req_ctx = run_ctx(&req_ctx, &tc.tenant_id, eruka_context.clone());
         let exec_result = match exec_svc.run(&req, &req_ctx).await {
             Ok(ok) => ok,
             Err(e) => {
@@ -318,6 +315,26 @@ pub async fn v1_chat(
     )))
 }
 
+/// The context one v1/chat run executes in: the tenant scope, plus this
+/// request's external (Eruka) context as a request-local intercept.
+///
+/// `tenant_scope` returns the tenant's cached realm, which every request of
+/// that tenant shares. Providing the external context on it, as this handler
+/// used to, pushed one undo entry (holding the previous context) onto the
+/// realm for every request: memory that grew without bound, and concurrent
+/// requests of one tenant reading each other's context.
+pub(crate) fn run_ctx(
+    req_ctx: &Arc<Context>,
+    tenant_id: &str,
+    external_context: Option<String>,
+) -> Arc<Context> {
+    let scoped = ares_agent::tenant_scope(req_ctx, tenant_id);
+    match external_context {
+        Some(ext) => scoped.with_intercept(ares_agent::ExternalContext(ext)),
+        None => scoped,
+    }
+}
+
 async fn ensure_research_model_allowed(
     state_ctx: &Arc<Context>,
     tenant_id: &str,
@@ -481,6 +498,37 @@ mod tests {
     use ares_types::types::ToolDefinition;
     use async_trait::async_trait;
     use serde_json::Value;
+
+    #[test]
+    fn external_context_stays_on_the_request_not_the_shared_realm() {
+        let root = Context::new_root();
+        root.provide(ares_store::TenantRealms::new(
+            std::any::TypeId::of::<ares_tools::Tools>(),
+            std::any::TypeId::of::<ares_agent::Execute>(),
+        ));
+
+        let first = run_ctx(&root, "acme", Some("first".into()));
+        let second = run_ctx(&root, "acme", Some("second".into()));
+        let plain = run_ctx(&root, "acme", None);
+
+        let realm = ares_agent::tenant_scope(&root, "acme");
+        assert!(
+            realm.get::<ares_agent::ExternalContext>().is_none(),
+            "the shared realm must not carry any request's external context"
+        );
+        assert_eq!(
+            first.get::<ares_agent::ExternalContext>().expect("first").0,
+            "first"
+        );
+        assert_eq!(
+            second
+                .get::<ares_agent::ExternalContext>()
+                .expect("second")
+                .0,
+            "second"
+        );
+        assert!(plain.get::<ares_agent::ExternalContext>().is_none());
+    }
 
     struct TestTool(&'static str);
 
